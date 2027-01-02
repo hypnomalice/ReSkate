@@ -656,6 +656,12 @@ struct Downloads {
     // Each pack asked for and the mods its install brings in (launcher_mods::record_brought_in),
     // noted once the queue has run out. UI thread.
     std::vector<std::pair<std::string, std::vector<std::string>>> brought;
+    // Lower-cased folders the player requested directly in the active batch, so a pack queued
+    // later in the same batch cannot claim them as dependencies it brought in. UI thread.
+    std::set<std::string, std::less<>> direct_requests;
+    // Store installs requested while an opening scan or manual Refresh has not yet supplied the
+    // on-disk installed versions; resolved and queued as soon as Phase 1 lands. UI thread.
+    std::vector<thunderstore::Package> deferred_requests;
     // What has finished since the queue was last empty of work.
     struct Batch {
         std::size_t done{}, cancelled{};
@@ -871,21 +877,23 @@ void refresh_mods(Launcher& launcher, ModsPanel& panel);
 // they finish. (Opening it reads the folder again; the check then reads only what changed.)
 void prepare_mods(ModsPanel& panel, const launcher_app::Session& session);
 // Waits (at most ten seconds) for a conflict check under way to finish: it may be reading the mod
-// files an install or uninstall is about to replace. Off the UI thread where it can be.
-void wait_for_conflict_check(const ModsPanel& panel);
+// files an install or uninstall is about to replace. Returns false on timeout. Off the UI thread where it can be.
+bool wait_for_conflict_check(const ModsPanel& panel);
 // Schedules an asynchronous Mods folder scan (Phase 1 list + optional Phase 2 folder sizes),
 // pumps completed snapshots on the UI thread, and acquires exclusive scan pause before disk mutations.
 void request_scan(ModsPanel& panel, const launcher_app::Session& session, bool measure_sizes = true);
 void pump_scan(ModsPanel& panel);
 bool mods_list_refreshing(const ModsPanel& panel) noexcept;
-bool mods_mutating(const ModsPanel& panel) noexcept;
+inline bool mods_mutating(const ModsPanel& panel) noexcept {
+    return panel.installing || panel.removal.busy || panel.skipped_op.busy;
+}
 ModsScan::Exclusion acquire_mod_scan_exclusion(ModsPanel& panel);
 // Queues a .zip or a folder to install (gui_mods_downloads.cpp). One already installed asks first,
 // unless `replace`.
 void start_install(ModsPanel& panel, const fs::path& source, bool replace);
 // Takes in the installs that have finished: the folder is read again, a mod in the way is asked
 // about, and once none is left the outcome is said. Every frame.
-void collect_install(ModsPanel& panel, const launcher_app::Session& session);
+void collect_install(ModsPanel& panel);
 // The bar along the bottom of the Mods page while mods are installed, and until it is dismissed:
 // how far they are, and the queue it opens. The height it needs (none when there is nothing to
 // show), and the bar drawn at `position` in the page, `width` wide.
@@ -983,7 +991,7 @@ void mod_items_page(const Fonts& fonts, ModsPanel& panel, const thunderstore::Pa
 // row says it ("1.64 GB"; empty when nothing), and the lines that say what of it loads when.
 void request_vram_scan(ModVramScan& scan) noexcept;
 void pump_vram_scan(ModsPanel& panel);
-void wait_for_vram_scan(ModsPanel& panel);
+bool wait_for_vram_scan(ModsPanel& panel);
 const mods::ModVram* mod_vram(const ModsPanel& panel, std::string_view name);
 std::string mod_vram_text(const ModsPanel& panel, const mods::Mod& mod);
 std::string mod_vram_on_demand_text(const ModsPanel& panel, const mods::Mod& mod);

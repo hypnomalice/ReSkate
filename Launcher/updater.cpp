@@ -372,7 +372,8 @@ struct AsyncRequest {
 };
 
 void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int timeout_ms,
-                          const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel) {
+                          const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel,
+                          bool allow_loopback_http = false) {
     if (cancel.cancelled()) fail("stopped");
     const auto win32 = [](std::string_view action) {
         fail(std::format("{} failed (Windows error {})", action, GetLastError()));
@@ -389,10 +390,11 @@ void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int time
         parts.dwStructSize = sizeof(parts);
         parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength =
             parts.dwUserNameLength = parts.dwPasswordLength = static_cast<DWORD>(-1);
-        if (!WinHttpCrackUrl(current.c_str(), static_cast<DWORD>(current.size()), 0, &parts) ||
-            parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength ||
+        const bool cracked = WinHttpCrackUrl(current.c_str(), static_cast<DWORD>(current.size()), 0, &parts) != FALSE;
+        const std::wstring host = cracked && parts.dwHostNameLength ? std::wstring(parts.lpszHostName, parts.dwHostNameLength) : std::wstring{};
+        const bool plain_loopback = allow_loopback_http && parts.nScheme == INTERNET_SCHEME_HTTP && host == L"127.0.0.1";
+        if (!cracked || (!plain_loopback && parts.nScheme != INTERNET_SCHEME_HTTPS) || host.empty() ||
             parts.dwUserNameLength || parts.dwPasswordLength) fail("Download URL must be HTTPS: " + utf8(current));
-        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
         std::wstring resource = parts.dwUrlPathLength ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
         if (parts.dwExtraInfoLength) resource.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
         Internet connection{WinHttpConnect(session.value, host.c_str(), parts.nPort, 0)};
@@ -404,8 +406,9 @@ void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int time
             request.close();
             request.state.secure_failure.store(false, std::memory_order_release);
             if (cancel.cancelled()) fail("stopped");
+            const DWORD flags = plain_loopback ? 0 : WINHTTP_FLAG_SECURE;
             HINTERNET opened = WinHttpOpenRequest(connection.value, L"GET", resource.c_str(), nullptr, nullptr,
-                                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                                                  WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
             if (!opened) win32("WinHttpOpenRequest");
             request.value = opened;
             DWORD redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -415,7 +418,7 @@ void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int time
             DWORD_PTR ctx = reinterpret_cast<DWORD_PTR>(&request.state);
             if (!WinHttpSetOption(opened, WINHTTP_OPTION_DISABLE_FEATURE, &redirects, sizeof(redirects)) ||
                 !WinHttpSetOption(opened, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon)) ||
-                (builtin_roots && !WinHttpSetOption(opened, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore))) ||
+                (!plain_loopback && builtin_roots && !WinHttpSetOption(opened, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore))) ||
                 !WinHttpSetOption(opened, WINHTTP_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx))) {
                 const auto error = GetLastError();
                 request.close();
@@ -451,7 +454,7 @@ void http_get_cancellable(const std::wstring& url, std::uint64_t limit, int time
         if (!send()) {
             if (cancel.cancelled()) fail("stopped");
             const auto err = GetLastError();
-            if (err != ERROR_WINHTTP_SECURE_FAILURE && !request.state.secure_failure.load(std::memory_order_acquire))
+            if (plain_loopback || (err != ERROR_WINHTTP_SECURE_FAILURE && !request.state.secure_failure.load(std::memory_order_acquire)))
                 win32("HTTPS request");
             open_request(true);
             if (!send()) {
@@ -514,8 +517,17 @@ void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
 
 void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
                  const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel) {
-    http_get_cancellable(url, limit, timeout_ms, sink, cancel);
+    http_get_cancellable(url, limit, timeout_ms, sink, cancel, false);
 }
+
+namespace detail {
+void http_stream_loopback_for_test(std::uint16_t port, std::wstring_view resource,
+                                   std::uint64_t limit, int timeout_ms,
+                                   const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel) {
+    const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + std::wstring(resource);
+    http_get_cancellable(url, limit, timeout_ms, sink, cancel, true);
+}
+} // namespace detail
 
 std::string http_post(const std::wstring& url, const wchar_t* content_type, std::string_view body,
                       std::uint64_t limit, int timeout_ms) {

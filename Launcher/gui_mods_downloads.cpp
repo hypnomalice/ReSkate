@@ -134,14 +134,13 @@ void run_job(ModsPanel& panel, Download& job, const fs::path& root) {
 // One of the queue's threads: takes the next mod waiting until none is, then ends.
 void work(ModsPanel& panel, fs::path root, std::shared_ptr<std::atomic<bool>> ended) {
     auto& queue = panel.downloads;
-    wait_for_conflict_check(panel);   // (it may be reading the mods these replace)
-    wait_for_vram_scan(panel);
-    auto scan_exclusion = acquire_mod_scan_exclusion(panel);
-    if (!scan_exclusion) {
+    const bool readers_stopped = wait_for_conflict_check(panel) && wait_for_vram_scan(panel);
+    auto scan_exclusion = readers_stopped ? acquire_mod_scan_exclusion(panel) : ModsScan::Exclusion{};
+    if (!readers_stopped || !scan_exclusion) {
         std::lock_guard lock(queue.mutex);
         for (const auto& waiting : queue.jobs) {
             if (waiting->state == Stage::queued) {
-                waiting->error = "Could not install while the Mods folder scan is still busy. Try again.";
+                waiting->error = "Could not install while a Mods folder scan is still busy. Try again.";
                 waiting->state = Stage::failed;
             }
         }
@@ -256,15 +255,42 @@ void start_install(ModsPanel& panel, const fs::path& source, bool replace) {
 void start_store_install(ModsPanel& panel, std::vector<thunderstore::Package> packages) {
     if (packages.empty()) return;
     auto& queue = panel.downloads;
-    // What is already waiting or on its way is not asked for twice.
+    // Hold install requests until the opening scan or manual Refresh has supplied the on-disk
+    // installed versions, so a pack cannot overwrite a newer hand-installed dependency. Once that
+    // list is known, adding to a running batch proceeds immediately.
+    if (!panel.scan_state.install_list_ready()) {
+        for (auto& pkg : packages) {
+            const bool dup = std::any_of(queue.deferred_requests.begin(), queue.deferred_requests.end(),
+                [&](const thunderstore::Package& p) { return p.full_name == pkg.full_name; });
+            if (!dup) queue.deferred_requests.push_back(std::move(pkg));
+        }
+        if (!panel.scan_state.list_refresh_requested() && !panel.root.empty())
+            panel.scan_state.request(panel.mod_scan, panel.root, mods_mutating(panel), true);
+        panel.message = "Waiting for the installed mods list before installing...";
+        panel.message_error = false;
+        return;
+    }
+    // Snapshot active jobs AND uncollected finished jobs under one lock so a package that just
+    // finished before collect_install() cannot be re-queued or claimed as a dependency of a later pack.
     std::set<std::string, std::less<>> queued;
+    std::vector<CompletedInstall> completed = panel.scan_state.completed_installs;
     {
         std::lock_guard lock(queue.mutex);
-        for (const auto& job : queue.jobs)
-            if (job->store && !over(job->state)) queued.insert(job->package.full_name);
+        for (const auto& job : queue.jobs) {
+            const auto st = job->state.load();
+            if (job->store && !over(st)) {
+                queued.insert(job->package.full_name);
+            } else if (st == Stage::done && !job->collected && !job->folder.empty()) {
+                completed.push_back({job->folder,
+                    job->installed_version.empty() ? job->version : job->installed_version,
+                    panel.scan_state.disk_epoch + 1});
+            }
+        }
     }
+    for (const auto& pkg : packages)
+        queue.direct_requests.insert(ascii_fold_name(ts::folder_for(pkg.full_name)));
     auto plan = plan_store_install(packages, panel.store.packages, panel.list,
-                                   panel.scan_state.completed_installs, queued);
+                                   completed, queued, queue.direct_requests);
     std::vector<std::shared_ptr<Download>> jobs;
     jobs.reserve(plan.to_queue.size());
     for (auto& needed : plan.to_queue) {
@@ -280,10 +306,13 @@ void start_store_install(ModsPanel& panel, std::vector<thunderstore::Package> pa
     enqueue(panel, std::move(jobs));
 }
 
-void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
-    (void)session;
+void collect_install(ModsPanel& panel) {
     pump_scan(panel);
     auto& queue = panel.downloads;
+    if (!queue.deferred_requests.empty() && panel.scan_state.install_list_ready()) {
+        auto deferred = std::exchange(queue.deferred_requests, {});
+        start_store_install(panel, std::move(deferred));
+    }
     if (!panel.installing) return;
     bool idle = true;
     std::vector<std::pair<std::string, std::string>> newly_done;
@@ -339,6 +368,7 @@ void collect_install(ModsPanel& panel, const launcher_app::Session& session) {
         }
     }
     queue.brought.clear();
+    queue.direct_requests.clear();
     // What the lot came to. Only what went wrong is said on the page; the bar says the rest.
     const auto& batch = queue.batch;
     const auto total = batch.done + batch.failed.size() + batch.cancelled;

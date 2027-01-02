@@ -222,12 +222,13 @@ public:
     }
 
     // Atomically collects ready Phase 1 and Phase 2 snapshots under one lock.
-    // A Phase 2 snapshot whose generation is ahead of `applied_gen` (and whose list has not been
-    // collected here) is left queued so it is never prematurely discarded between polls.
-    [[nodiscard]] Ready take_ready(std::uint64_t applied_gen) {
+    // When `hold_list` is true (e.g. while dragging a row), any ready Phase 1 list is left queued
+    // so rows do not shift under the pointer, while Phase 2 sizes for the already-applied list
+    // still land so drag frames do not discard and repeat folder-size walks.
+    [[nodiscard]] Ready take_ready(std::uint64_t applied_gen, bool hold_list = false) {
         std::lock_guard lock(mutex_);
         Ready out;
-        if (list_ready_) {
+        if (!hold_list && list_ready_) {
             out.list = std::move(list_ready_);
             list_ready_.reset();
         }
@@ -240,22 +241,6 @@ public:
                 sizes_ready_.reset();
             }
         }
-        return out;
-    }
-
-    [[nodiscard]] std::optional<ListSnapshot> take_list() {
-        std::lock_guard lock(mutex_);
-        if (!list_ready_) return std::nullopt;
-        auto out = std::move(list_ready_);
-        list_ready_.reset();
-        return out;
-    }
-
-    [[nodiscard]] std::optional<SizesSnapshot> take_sizes() {
-        std::lock_guard lock(mutex_);
-        if (!sizes_ready_) return std::nullopt;
-        auto out = std::move(sizes_ready_);
-        sizes_ready_.reset();
         return out;
     }
 
@@ -504,14 +489,15 @@ struct StoreInstallPlan {
 };
 
 // Plans which Thunderstore packages to queue and which new dependencies each requested pack brings
-// in, accounting for mods already on disk, mods completed earlier in the current batch, and jobs
-// still queued/running.
+// in, accounting for mods already on disk, mods completed earlier in the current batch (including
+// uncollected successes), jobs still queued/running, and packages requested directly by the player.
 inline StoreInstallPlan plan_store_install(
     std::span<const thunderstore::Package> requested,
     std::span<const thunderstore::Package> listing,
     const mods::ModList& list,
     const std::vector<CompletedInstall>& completed,
-    const std::set<std::string, std::less<>>& active_queued) {
+    const std::set<std::string, std::less<>>& active_queued,
+    const std::set<std::string, std::less<>>& directly_requested = {}) {
     StoreInstallPlan plan;
     const auto have = effective_installed_versions(list, completed, false);
     std::set<std::string, std::less<>> had;
@@ -521,6 +507,11 @@ inline StoreInstallPlan plan_store_install(
         had.insert(folded);
         version_of.emplace(folded, version);
     }
+    std::set<std::string, std::less<>> direct_folded;
+    for (const auto& name : directly_requested) direct_folded.insert(ascii_fold_name(name));
+    for (const auto& package : requested)
+        direct_folded.insert(ascii_fold_name(thunderstore::folder_for(package.full_name)));
+
     std::map<std::string, std::string, std::less<>> completed_version_of;
     for (const auto& done : completed)
         if (!done.folder.empty()) completed_version_of[ascii_fold_name(done.folder)] = done.version;
@@ -548,7 +539,8 @@ inline StoreInstallPlan plan_store_install(
         std::vector<std::string> brings;
         for (auto& needed : thunderstore::with_dependencies(package, listing, installed)) {
             const auto folder = thunderstore::folder_for(needed.full_name);
-            if (needed.full_name != package.full_name && !had.contains(ascii_fold_name(folder)))
+            const auto folded = ascii_fold_name(folder);
+            if (needed.full_name != package.full_name && !had.contains(folded) && !direct_folded.contains(folded))
                 brings.push_back(folder);
             if (!queued.insert(needed.full_name).second) continue;
             plan.to_queue.push_back(std::move(needed));
@@ -560,6 +552,8 @@ inline StoreInstallPlan plan_store_install(
 
 // Tracks monotonic disk-change / refresh epochs so:
 //   - Local order rewrites cannot run while a Phase 1 replacement list is outstanding.
+//   - Store installs wait until an opening or manual Refresh has supplied the on-disk versions,
+//     while still allowing players to add to a running batch once that list is known.
 //   - Profile settlement waits until a post-install Phase 1 snapshot actually lands.
 //   - An interrupted or failed subsequent batch never loses an earlier batch's refresh obligation.
 //   - Local edits during Phase 2 never cancel folder-size measurement.
@@ -567,6 +561,7 @@ struct ModsScanState {
     bool scanned{};
     std::uint64_t disk_epoch{};
     std::uint64_t applied_disk_epoch{};
+    std::uint64_t install_ready_epoch{};
     std::uint64_t sizes_epoch{};
     std::uint64_t applied_sizes_epoch{};
     std::uint64_t applied_gen{};
@@ -575,7 +570,6 @@ struct ModsScanState {
     std::uint64_t launched_sizes_gen{};
     std::uint64_t launched_sizes_epoch{};
     bool scan_pending{};
-    bool scan_list_pending{};
     std::vector<CompletedInstall> completed_installs;
 
     [[nodiscard]] bool list_refresh_requested() const noexcept {
@@ -584,6 +578,13 @@ struct ModsScanState {
 
     [[nodiscard]] bool list_refresh_outstanding() const noexcept {
         return !scanned || applied_disk_epoch < disk_epoch;
+    }
+
+    // True once the opening scan or latest manual Refresh has supplied on-disk installed versions.
+    // Completed batch installs advance `disk_epoch` without advancing `install_ready_epoch`, so
+    // players can keep adding to an active batch after the initial list is known.
+    [[nodiscard]] bool install_list_ready() const noexcept {
+        return scanned && applied_disk_epoch >= install_ready_epoch;
     }
 
     [[nodiscard]] bool sizes_refresh_needed() const noexcept {
@@ -600,10 +601,10 @@ struct ModsScanState {
 
     // Records that on-disk Mods/ state changed (or an explicit Refresh was requested) and must be
     // reflected in a Phase 1 scan launched after this point.
-    std::uint64_t note_disk_change(bool sizes = true) noexcept {
+    std::uint64_t note_disk_change(bool sizes = true, bool require_for_install = true) noexcept {
         ++disk_epoch;
+        if (require_for_install) install_ready_epoch = disk_epoch;
         if (sizes) sizes_epoch = disk_epoch;
-        scan_list_pending = true;
         scan_pending = true;
         return disk_epoch;
     }
@@ -611,7 +612,7 @@ struct ModsScanState {
     // Records a mod that finished installing in an active batch so dependency resolution and GET MODS
     // see it until a Phase 1 scan covering this epoch lands.
     std::uint64_t record_completed_install(std::string folder, std::string version) {
-        const auto epoch = note_disk_change(true);
+        const auto epoch = note_disk_change(true, /*require_for_install=*/false);
         if (folder.empty()) return epoch;
         const auto folded = ascii_fold_name(folder);
         for (auto& existing : completed_installs) {
@@ -630,6 +631,7 @@ struct ModsScanState {
     std::uint64_t mark_sync_applied(bool want_sizes = true) noexcept {
         ++disk_epoch;
         applied_disk_epoch = disk_epoch;
+        install_ready_epoch = disk_epoch;
         if (want_sizes) sizes_epoch = disk_epoch;
         else applied_sizes_epoch = sizes_epoch;
         scanned = true;
@@ -637,7 +639,6 @@ struct ModsScanState {
         launched_epoch = disk_epoch;
         launched_sizes_gen = 0;
         launched_sizes_epoch = 0;
-        scan_list_pending = false;
         std::erase_if(completed_installs, [&](const CompletedInstall& item) {
             return applied_disk_epoch >= item.disk_epoch;
         });
@@ -651,7 +652,6 @@ struct ModsScanState {
         std::erase_if(completed_installs, [&](const CompletedInstall& item) {
             return applied_disk_epoch >= item.disk_epoch;
         });
-        scan_list_pending = list_refresh_outstanding();
     }
 
     void on_sizes_applied() noexcept {
@@ -661,7 +661,7 @@ struct ModsScanState {
     }
 
     void request(ModsScan& scan, const std::filesystem::path& root, bool mutating, bool measure_sizes = true) {
-        note_disk_change(measure_sizes);
+        note_disk_change(measure_sizes, /*require_for_install=*/true);
         if (!mutating) launch_if_needed(scan, root);
     }
 
@@ -680,7 +680,6 @@ struct ModsScanState {
         if (gen != 0) {
             launched_gen = gen;
             launched_epoch = target_epoch;
-            scan_list_pending = true;
             scan_pending = true;
             return true;
         }
@@ -718,27 +717,24 @@ struct ModsScanState {
               ApplyList&& on_list, ApplySizes&& on_sizes, DirsProvider&& dirs_provider) {
         if (!mutating) launch_if_needed(scan, root);
         const auto wanted = scan.wanted_generation();
-        if (!hold_list) {
-            auto ready = scan.take_ready(applied_gen);
-            if (ready.list && ready.list->root == root && ready.list->generation == wanted) {
-                const auto gen = ready.list->generation;
-                const auto snap_epoch = ready.list->disk_epoch;
-                on_list(std::move(*ready.list));
-                on_list_applied(gen, snap_epoch);
-            }
-            if (ready.sizes && ready.sizes->root == root &&
-                ready.sizes->generation == applied_gen &&
-                ready.sizes->generation == wanted) {
-                on_sizes(std::move(*ready.sizes));
-                on_sizes_applied();
-            }
+        auto ready = scan.take_ready(applied_gen, hold_list);
+        if (!hold_list && ready.list && ready.list->root == root && ready.list->generation == wanted) {
+            const auto gen = ready.list->generation;
+            const auto snap_epoch = ready.list->disk_epoch;
+            on_list(std::move(*ready.list));
+            on_list_applied(gen, snap_epoch);
+        }
+        if (ready.sizes && ready.sizes->root == root &&
+            ready.sizes->generation == applied_gen &&
+            ready.sizes->generation == wanted) {
+            on_sizes(std::move(*ready.sizes));
+            on_sizes_applied();
         }
         // If an applied snapshot belonged to an older epoch than `disk_epoch`, kick off the newer one now;
         // otherwise if Phase 2 sizes were interrupted after Phase 1 landed, restart Phase 2 only.
         if (!mutating) {
             if (!launch_if_needed(scan, root)) launch_sizes_if_needed(scan, root, dirs_provider);
         }
-        scan_list_pending = list_refresh_outstanding();
         scan_pending = list_refresh_requested() || scan.busy();
     }
 

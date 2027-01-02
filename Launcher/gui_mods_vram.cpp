@@ -155,7 +155,7 @@ void pump_vram_scan(ModsPanel& panel) {
     // Installs can finish in quick succession. Wait for the old scan to exit
     // and the mod folders to settle before reading the latest list.
     if (scan.refresh_requested) {
-        if (!scan.running && !panel.installing && !panel.removal.busy) start_vram_scan(panel);
+        if (!scan.running && !mods_mutating(panel)) start_vram_scan(panel);
         return;
     }
     std::lock_guard lock(scan.mutex);
@@ -166,11 +166,12 @@ void pump_vram_scan(ModsPanel& panel) {
     scan.done.clear();
 }
 
-void wait_for_vram_scan(ModsPanel& panel) {
+bool wait_for_vram_scan(ModsPanel& panel) {
     auto& scan = panel.vram;
-    if (!scan.running) return;
+    if (!scan.running) return true;
     request_vram_scan(scan);
     for (int waited = 0; scan.running && waited < 500; ++waited) Sleep(20);
+    return !scan.running;
 }
 
 const mods::ModVram* mod_vram(const ModsPanel& panel, std::string_view name) {

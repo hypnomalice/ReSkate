@@ -53,6 +53,11 @@ int main() {
     check(scan.refresh_requested, "a new scan also waits until removals finish");
 
     panel.removal.busy = false;
+    panel.skipped_op.busy = true;
+    pump_vram_scan(panel);
+    check(scan.refresh_requested, "a new scan also waits while Replace / skipped-folder op is busy");
+
+    panel.skipped_op.busy = false;
     pump_vram_scan(panel);
     check(!scan.refresh_requested && !scan.worker.joinable(), "the latest refresh is taken once the folders settle");
     check(scan.done.empty() && scan.known.empty(), "old results are cleared when the newest list is empty");

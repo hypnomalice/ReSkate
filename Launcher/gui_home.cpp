@@ -730,13 +730,16 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
                    : map.empty() ? (ui.mods_enabled ? "Ready   /   " + mods_text : std::string("Ready"))
                    : ui.mods_enabled ? "Ready   /   " + map + " with " + mods_text : "Ready   /   " + map;
         }
-        // Not while mods are still coming in: Skate would start on a Mods folder half written.
+        // Not while mods are still coming in, removing, or moving: Skate would start on a Mods folder half written.
         if (mods_panel.installing) {
             enabled = false;
             detail = "Waiting for your mods to finish installing";
         } else if (mods_panel.removal.busy) {
             enabled = false;
             detail = "Waiting for your mods to finish uninstalling";
+        } else if (mods_panel.skipped_op.busy) {
+            enabled = false;
+            detail = "Waiting for your mods to finish updating";
         }
         break;
     case Phase::launching: label = "LAUNCHING"; enabled = false; break;

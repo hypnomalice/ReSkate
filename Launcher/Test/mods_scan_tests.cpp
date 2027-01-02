@@ -614,17 +614,21 @@ void icon_shutdown_interrupts_hung_http() {
                 launcher_update::HttpCancel cancel;
                 const auto url = L"https://127.0.0.1:" + std::to_wstring(port) + L"/icon.png";
                 std::atomic<bool> worker_done{false};
+                std::string error_msg;
                 const auto began = std::chrono::steady_clock::now();
                 std::thread fetcher([&] {
                     try {
                         launcher_update::http_stream(url, 6 * 1024 * 1024, 20000,
                             [](const char*, DWORD) {}, cancel);
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& e) {
+                        error_msg = e.what();
                     }
                     worker_done = true;
                 });
 
-                wait_until([&] { return accepted.load(); }, std::chrono::seconds(2));
+                check(wait_until([&] { return accepted.load(); }, std::chrono::seconds(2)),
+                      "Loopback server actually accepted the real WinHTTP connection");
+                check(!worker_done.load(), "WinHTTP request is still in flight before cancel");
                 const auto cancel_at = std::chrono::steady_clock::now();
                 cancel.cancel();
                 fetcher.join();
@@ -632,8 +636,8 @@ void icon_shutdown_interrupts_hung_http() {
                     std::chrono::steady_clock::now() - cancel_at).count();
                 const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - began).count();
-                check(worker_done.load() && cancel_ms < 2000 && total_ms < 5000,
-                      "Real WinHTTP async http_stream unblocks promptly on HttpCancel instead of waiting 20s timeout");
+                check(worker_done.load() && error_msg == "stopped" && cancel_ms < 2000 && total_ms < 5000,
+                      "Real WinHTTP async http_stream unblocks promptly with 'stopped' on HttpCancel");
 
                 stop_server = true;
                 closesocket(listener);
@@ -642,41 +646,105 @@ void icon_shutdown_interrupts_hung_http() {
                 closesocket(listener);
             }
         }
-        WSACleanup();
-    }
 
-    // Part B: Cancellation-aware worker shutdown at all three stages:
-    //   0 = before response headers, 1 = before first body chunk, 2 = between chunks.
-    for (int stage = 0; stage < 3; ++stage) {
-        launcher_update::HttpCancel cancel;
-        std::atomic<bool> reached_stage{false};
-        std::atomic<int> chunks_seen{0};
-        std::thread worker([&] {
-            const auto wait_cancel = [&] {
-                reached_stage = true;
-                WaitForSingleObject(cancel.event(), 10000);
-                return cancel.cancelled();
-            };
-            if (stage == 0) {
-                if (wait_cancel()) return;
+        // Part B: Real WinHTTP async body-read cancellation at two body stages:
+        //   stage 1 = HTTP 200 headers sent, first body chunk held;
+        //   stage 2 = HTTP 200 headers + first 512B chunk delivered, second 512B chunk held.
+        for (int stage : {1, 2}) {
+            SOCKET body_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            check(body_listener != INVALID_SOCKET, "Created loopback socket for HTTP body cancel test");
+            if (body_listener == INVALID_SOCKET) continue;
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            int addr_len = sizeof(addr);
+            const bool bound = bind(body_listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                               listen(body_listener, 1) == 0 &&
+                               getsockname(body_listener, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0;
+            check(bound, "Bound loopback socket for HTTP body cancel test");
+            if (!bound) {
+                closesocket(body_listener);
+                continue;
             }
-            if (stage == 1) {
-                if (wait_cancel()) return;
-            }
-            ++chunks_seen;
+            const std::uint16_t port = ntohs(addr.sin_port);
+            std::atomic<bool> accepted{false};
+            std::atomic<bool> sent_stage{false};
+            std::atomic<bool> stop_server{false};
+            std::thread server([&] {
+                SOCKET client = accept(body_listener, nullptr, nullptr);
+                if (client != INVALID_SOCKET) {
+                    accepted = true;
+                    char req_buf[1024]{};
+                    std::string req;
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        const int n = recv(client, req_buf, sizeof(req_buf), 0);
+                        if (n <= 0) break;
+                        req.append(req_buf, static_cast<std::size_t>(n));
+                    }
+                    const std::string hdr =
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 131072\r\n\r\n";
+                    send(client, hdr.data(), static_cast<int>(hdr.size()), 0);
+                    if (stage == 2) {
+                        const std::string chunk1(65536, 'A');
+                        std::size_t off = 0;
+                        while (off < chunk1.size()) {
+                            const int sent = send(client, chunk1.data() + off, static_cast<int>(chunk1.size() - off), 0);
+                            if (sent <= 0) break;
+                            off += static_cast<std::size_t>(sent);
+                        }
+                    }
+                    sent_stage = true;
+                    while (!stop_server.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    closesocket(client);
+                }
+            });
+
+            launcher_update::HttpCancel cancel;
+            std::atomic<bool> worker_done{false};
+            std::atomic<std::size_t> bytes_seen{0};
+            std::atomic<int> chunks_seen{0};
+            std::string error_msg;
+            std::thread fetcher([&] {
+                try {
+                    launcher_update::detail::http_stream_loopback_for_test(
+                        port, L"/icon.png", 6 * 1024 * 1024, 20000,
+                        [&](const char*, DWORD sz) {
+                            bytes_seen.fetch_add(sz);
+                            chunks_seen.fetch_add(1);
+                        },
+                        cancel);
+                } catch (const std::exception& e) {
+                    error_msg = e.what();
+                }
+                worker_done = true;
+            });
+
+            check(wait_until([&] { return accepted.load() && sent_stage.load(); }, std::chrono::seconds(2)),
+                  "Loopback server sent response headers/chunk for real WinHTTP body read test");
             if (stage == 2) {
-                if (wait_cancel()) return;
+                check(wait_until([&] { return bytes_seen.load() == 65536; }, std::chrono::seconds(2)),
+                      "Real WinHTTP delivered first 64 KiB chunk before stalling on chunk 2");
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
-            ++chunks_seen;
-        });
-        check(wait_until([&] { return reached_stage.load(); }), "Icon worker reached hung HTTP stage");
-        const auto began = std::chrono::steady_clock::now();
-        cancel.cancel();
-        worker.join();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - began).count();
-        check(elapsed < 250, "Icon worker shutdown completes promptly without waiting for another byte");
-        if (stage == 2) check(chunks_seen.load() == 1, "Between-chunks cancellation stops before chunk 2");
+            check(!worker_done.load(), "WinHTTP body read is still blocked in flight before cancel");
+            const auto cancel_at = std::chrono::steady_clock::now();
+            cancel.cancel();
+            fetcher.join();
+            const auto cancel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - cancel_at).count();
+            check(worker_done.load() && error_msg == "stopped" && cancel_ms < 2000,
+                  "Real WinHTTP body read unblocks promptly with 'stopped' on HttpCancel");
+            if (stage == 1) check(bytes_seen.load() == 0, "Stage 1 cancelled before any body byte arrived");
+            if (stage == 2) check(bytes_seen.load() == 65536 && chunks_seen.load() >= 1,
+                                  "Stage 2 delivered chunk 1 and cancelled before chunk 2");
+
+            stop_server = true;
+            closesocket(body_listener);
+            server.join();
+        }
+        WSACleanup();
     }
 
     // Part C: Pre-cancelled HttpCancel aborts immediately without starting a request.
@@ -808,6 +876,210 @@ void closed_panel_does_not_auto_scan_and_interrupted_phase2_recovers(const fs::p
           "Closing Mod Manager keeps scanned=false on home screen so reopening triggers a fresh scan");
 }
 
+// Round 2 Must-Fix #1: Reopening Mod Manager while an earlier opening's scan is still running
+// issues a fresh request and keeps edits locked until the post-reopen read lands, preserving
+// disabled mods added between close and reopen in both arrival orders.
+void reopen_while_first_scan_running_preserves_disabled_mod(const fs::path& base) {
+    for (bool finish_before_reopen : {true, false}) {
+        const fs::path root = base / (finish_before_reopen ? "reopen_finish_before" : "reopen_finish_after");
+        const fs::path mods_dir = root / "Mods";
+        fs::remove_all(root);
+        write_text(mods_dir / "Team-A" / "manifest.json", R"({"name":"A","version_number":"1.0.0"})");
+
+        launcher_gui::ModsScan scan;
+        std::atomic<bool> hold_first{true};
+        std::atomic<bool> first_read_done{false};
+        std::atomic<int> read_count{0};
+        scan.set_readers(
+            [&](const fs::path& mroot, const std::function<bool()>&) {
+                const int n = ++read_count;
+                launcher_gui::ModsScan::ListSnapshot snap;
+                snap.list = mods::scan_mods(mroot.parent_path());
+                if (n == 1) {
+                    first_read_done = true;
+                    while (hold_first.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return snap;
+            },
+            [](const fs::path&, const std::function<bool()>&) -> std::uint64_t { return 0; });
+
+        launcher_gui::ModsScanState state;
+        mods::ModList current;
+        int shown_tab = -1;
+        const auto pump = [&] {
+            state.pump(scan, mods_dir, false, false,
+                       [&](launcher_gui::ModsScan::ListSnapshot&& snap) { current = std::move(snap.list); },
+                       [](launcher_gui::ModsScan::SizesSnapshot&&) {});
+        };
+        const auto open_panel = [&] {
+            if (shown_tab == -1) state.request(scan, mods_dir, false, false);
+            pump();
+            shown_tab = 0;
+        };
+        const auto close_panel = [&] {
+            state.scanned = false;
+            shown_tab = -1;
+        };
+
+        // 1. Open Mod Manager with A installed; hold first Phase 1 after it reads A.
+        open_panel();
+        check(wait_until([&] { return first_read_done.load(); }), "First scan read A");
+
+        // 2. Press BACK, add B, and disable B in mods.json.
+        close_panel();
+        write_text(mods_dir / "Team-B" / "manifest.json", R"({"name":"B","version_number":"1.0.0"})");
+        check(mods::set_mod_enabled(mods_dir, "Team-B", false), "Disabled B in mods.json");
+
+        if (finish_before_reopen) {
+            hold_first = false;
+            check(wait_until([&] { return !scan.busy(); }), "First scan finished before reopen");
+        }
+
+        // 3. Reopen Mod Manager: must issue a brand-new scan request and keep edits locked.
+        open_panel();
+        if (!finish_before_reopen) {
+            check(!state.can_rewrite_order(), "Edits stay locked while post-reopen scan is pending");
+            hold_first = false;
+        }
+        check(wait_until([&] {
+            pump();
+            return state.can_rewrite_order();
+        }), "Post-reopen scan lands and unlocks editing");
+        check(current.entries.size() == 2, "Post-reopen list includes both A and B");
+
+        // 4. Switch A off and save: B must remain disabled on disk.
+        for (auto& e : current.entries)
+            if (e.mod.name == "Team-A") e.enabled = false;
+        mods::save_mod_order(mods_dir, current.entries);
+        const auto saved = mods::scan_mods(root);
+        bool a_off = false, b_off = false;
+        for (const auto& e : saved.entries) {
+            if (e.mod.name == "Team-A") a_off = !e.enabled;
+            if (e.mod.name == "Team-B") b_off = !e.enabled;
+        }
+        check(a_off && b_off, "Reopening during scan never switches disabled mod B back on");
+    }
+}
+
+// Round 2 Must-Fix #2 & Should-Fix #4:
+// - Installing a pack while opening/manual Refresh is in flight (including starting with an empty
+//   list, as with #527) defers dependency resolution until Phase 1 supplies installed versions so
+//   a newer hand-installed B 2.0.0 is never downgraded to 1.0.0.
+// - Requesting C while directly-requested B is still installing, done-before-collection, or
+//   done-after-collection never lets C claim B in `brought` or re-queue B.
+void deferred_install_during_refresh_and_direct_request_ownership() {
+    auto pkg_b = make_pkg("Team", "B", "1.0.0");
+    auto pkg_c = make_pkg("Team", "C", "1.0.0", {"Team-B-1.0.0"});
+    std::vector<thunderstore::Package> listing{pkg_b, pkg_c};
+
+    // Part A: Empty initial list (as with #527) + opening scan in flight -> install_list_ready() is false.
+    {
+        launcher_gui::ModsScanState state;
+        check(!state.install_list_ready(), "Empty un-scanned list is not ready for store install planning");
+
+        const auto ep = state.note_disk_change(true, true);
+        check(!state.install_list_ready(), "Opening refresh holds install dependency resolution");
+
+        mods::ModList fresh_list;
+        mods::ModEntry b2;
+        b2.mod.name = "Team-B";
+        b2.mod.version = "2.0.0";
+        b2.enabled = true;
+        fresh_list.entries.push_back(b2);
+        state.on_list_applied(1, ep);
+        check(state.install_list_ready(), "Phase 1 landing makes install planning ready");
+
+        const auto plan = launcher_gui::plan_store_install(
+            std::span<const thunderstore::Package>(&pkg_c, 1), listing, fresh_list, state.completed_installs, {}, {});
+        check(plan.to_queue.size() == 1 && plan.to_queue[0].full_name == "Team-C" && plan.brought.empty(),
+              "Deferred install resolves against fresh Phase 1 list and keeps hand-installed B 2.0.0");
+
+        state.record_completed_install("Team-C", "1.0.0");
+        check(state.install_list_ready(), "Completed batch install keeps install_list_ready() true for adding to batch");
+
+        state.note_disk_change(true, true);
+        check(!state.install_list_ready(), "Manual Refresh holds install dependency resolution until Phase 1 lands");
+    }
+
+    // Part B: Direct request ownership across all 3 timings (B installing, B done before collection, B done after collection).
+    {
+        mods::ModList empty_list;
+        std::set<std::string, std::less<>> direct{"team-b"};
+
+        auto plan1 = launcher_gui::plan_store_install(
+            std::span<const thunderstore::Package>(&pkg_c, 1), listing, empty_list, {}, {"Team-B"}, direct);
+        check(plan1.to_queue.size() == 1 && plan1.to_queue[0].full_name == "Team-C" && plan1.brought.empty(),
+              "Pack C must not claim directly-requested B while B is still installing");
+
+        std::vector<launcher_gui::CompletedInstall> uncollected{{"Team-B", "1.0.0", 2}};
+        auto plan2 = launcher_gui::plan_store_install(
+            std::span<const thunderstore::Package>(&pkg_c, 1), listing, empty_list, uncollected, {}, direct);
+        check(plan2.to_queue.size() == 1 && plan2.to_queue[0].full_name == "Team-C" && plan2.brought.empty(),
+              "Pack C must not re-queue or claim B when B finished before collection");
+
+        std::vector<launcher_gui::CompletedInstall> collected{{"Team-B", "1.0.0", 1}};
+        auto plan3 = launcher_gui::plan_store_install(
+            std::span<const thunderstore::Package>(&pkg_c, 1), listing, empty_list, collected, {}, direct);
+        check(plan3.to_queue.size() == 1 && plan3.to_queue[0].full_name == "Team-C" && plan3.brought.empty(),
+              "Pack C must not claim B after collection");
+    }
+}
+
+// Round 2 Should-Fix #5: Holding a row (hold_list=true) for 8 frames must let Phase 2 sizes for
+// the applied list land in 1 walk instead of discarding and restarting Phase 2 on every frame.
+void dragging_row_does_not_repeat_phase2_walks(const fs::path& base) {
+    const fs::path root = base / "drag_phase2_once";
+    const fs::path mods_dir = root / "Mods";
+    fs::remove_all(root);
+    write_text(mods_dir / "Team-A" / "manifest.json", R"({"name":"A","version_number":"1.0.0"})");
+    write_text(mods_dir / "Team-A" / "payload.bin", std::string(1024, 'z'));
+
+    launcher_gui::ModsScan scan;
+    std::atomic<int> size_walks{0};
+    scan.set_readers(
+        [](const fs::path& mroot, const std::function<bool()>&) {
+            launcher_gui::ModsScan::ListSnapshot snap;
+            snap.list = mods::scan_mods(mroot.parent_path());
+            return snap;
+        },
+        [&](const fs::path& dir, const std::function<bool()>&) -> std::uint64_t {
+            ++size_walks;
+            std::uint64_t total = 0;
+            for (const auto& entry : fs::recursive_directory_iterator(dir))
+                if (entry.is_regular_file()) total += entry.file_size();
+            return total;
+        });
+
+    launcher_gui::ModsScanState state;
+    mods::ModList current;
+    std::map<std::string, std::uint64_t, std::less<>> sizes;
+    const auto dirs_of = [&] {
+        launcher_gui::ModsScan::FolderList dirs;
+        for (const auto& e : current.entries) dirs.emplace_back(e.mod.name, e.mod.directory);
+        return dirs;
+    };
+
+    state.request(scan, mods_dir, false, true);
+    check(wait_until([&] {
+        state.pump(scan, mods_dir, false, false,
+                   [&](launcher_gui::ModsScan::ListSnapshot&& snap) { current = std::move(snap.list); },
+                   [&](launcher_gui::ModsScan::SizesSnapshot&& snap) { sizes = std::move(snap.sizes); },
+                   dirs_of);
+        return state.scanned;
+    }), "Initial Phase 1 landed");
+
+    // Simulate 8 frames holding a row (hold_list=true), letting any walk finish before the next frame.
+    for (int frame = 0; frame < 8; ++frame) {
+        check(wait_until([&] { return !scan.busy(); }), "Worker idle before next held frame");
+        state.pump(scan, mods_dir, false, /*hold_list=*/true,
+                   [&](launcher_gui::ModsScan::ListSnapshot&& snap) { current = std::move(snap.list); },
+                   [&](launcher_gui::ModsScan::SizesSnapshot&& snap) { sizes = std::move(snap.sizes); },
+                   dirs_of);
+    }
+    check(size_walks.load() == 1, "8 held drag frames run exactly 1 folder-size walk, not 9");
+    check(sizes.contains("Team-A") && sizes.at("Team-A") >= 1024, "Folder sizes landed during drag");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -822,6 +1094,9 @@ int main(int argc, char** argv) {
     icon_shutdown_interrupts_hung_http();
     large_list_pruning_avoids_quadratic_walk();
     closed_panel_does_not_auto_scan_and_interrupted_phase2_recovers(fixture);
+    reopen_while_first_scan_running_preserves_disabled_mod(fixture);
+    deferred_install_during_refresh_and_direct_request_ownership();
+    dragging_row_does_not_repeat_phase2_walks(fixture);
     if (failures) return 1;
     std::cout << "Launcher ModsScan tests passed\n";
     return 0;

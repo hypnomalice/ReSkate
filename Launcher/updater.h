@@ -110,6 +110,13 @@ void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
 // connection/header/body waits promptly with safe handle ownership.
 void http_stream(const std::wstring& url, std::uint64_t limit, int timeout_ms,
                  const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel);
+namespace detail {
+// Test-only entry point exercising the exact async WinHTTP read/cancel path against a loopback
+// HTTP test server on 127.0.0.1. Production callers must use http_stream() (strictly HTTPS).
+void http_stream_loopback_for_test(std::uint16_t port, std::wstring_view resource,
+                                   std::uint64_t limit, int timeout_ms,
+                                   const std::function<void(const char*, DWORD)>& sink, HttpCancel& cancel);
+} // namespace detail
 // An HTTPS POST of `body`; the answer's body, which must come with a 200 or 201 and
 // fit in `limit` bytes. No redirect is followed. Throws a readable message otherwise.
 std::string http_post(const std::wstring& url, const wchar_t* content_type, std::string_view body,

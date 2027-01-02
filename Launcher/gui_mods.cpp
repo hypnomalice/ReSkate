@@ -55,8 +55,8 @@ void pump_conflict_check(ModsPanel& panel) {
         }
     }
     if (!check.running && check.worker.joinable()) check.worker.join();
-    // (Not while mods are being installed or updated: it reads the files they replace.)
-    if (check.due < 0 || ImGui::GetTime() < check.due || check.running || panel.root.empty() || panel.installing || panel.removal.busy) return;
+    // (Not while mods are being installed, removed, or moved: it reads the files they touch.)
+    if (check.due < 0 || ImGui::GetTime() < check.due || check.running || panel.root.empty() || mods_mutating(panel)) return;
     check.due = -1;
     // The worker gets its own copy of the mods: the list can change while it runs.
     auto snapshot = std::make_shared<std::vector<mods::Mod>>();
@@ -1178,8 +1178,12 @@ void settle_skipped(ModsPanel& panel, const launcher_mods::SkippedFolder& skippe
     try {
         op.worker = std::thread([&panel, root = panel.root, skipped, way] {
             auto& op = panel.skipped_op;
-            wait_for_conflict_check(panel);
-            wait_for_vram_scan(panel);
+            if (!wait_for_conflict_check(panel) || !wait_for_vram_scan(panel)) {
+                op.message = "Could not update the Mods folder while a scan is still busy. Try again.";
+                op.error = true;
+                op.running = false;
+                return;
+            }
             auto scan_exclusion = acquire_mod_scan_exclusion(panel);
             if (!scan_exclusion) {
                 op.message = "Could not update the Mods folder while a scan is still busy. Try again.";
@@ -2052,8 +2056,9 @@ std::vector<fs::path> pick_files(HWND owner, const wchar_t* title, const wchar_t
     return paths;
 }
 
-void wait_for_conflict_check(const ModsPanel& panel) {
+bool wait_for_conflict_check(const ModsPanel& panel) {
     for (int waited = 0; panel.conflicts.running && waited < 500; ++waited) Sleep(20);
+    return !panel.conflicts.running;
 }
 
 // Uninstalls the mods on a thread of its own (ModsPanel::Removal). The scans that may be reading their
@@ -2077,12 +2082,11 @@ void start_removal(ModsPanel& panel, std::vector<std::string> names) {
                 return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
             };
             const auto began = std::chrono::steady_clock::now();
-            wait_for_conflict_check(panel);
-            wait_for_vram_scan(panel);
-            auto scan_exclusion = acquire_mod_scan_exclusion(panel);
+            const bool readers_stopped = wait_for_conflict_check(panel) && wait_for_vram_scan(panel);
+            auto scan_exclusion = readers_stopped ? acquire_mod_scan_exclusion(panel) : ModsScan::Exclusion{};
             removal.waited = seconds(began);
-            if (!scan_exclusion) {
-                removal.failure = "Could not uninstall while the Mods folder scan is still busy. Try again.";
+            if (!readers_stopped || !scan_exclusion) {
+                removal.failure = "Could not uninstall while a Mods folder scan is still busy. Try again.";
                 removal.running = false;
                 return;
             }
@@ -2121,7 +2125,7 @@ void prepare_mods(ModsPanel& panel, const launcher_app::Session& session) {
     pump_conflict_check(panel);
     // Mods go on installing with the page closed; their outcome is taken in here, so PLAY, held
     // until they are in, comes back.
-    collect_install(panel, session);
+    collect_install(panel);
     collect_skipped_op(panel, session);
 }
 
@@ -2166,10 +2170,6 @@ void apply_scan_list(ModsPanel& panel, ModsScan::ListSnapshot&& snap) {
 }
 
 } // namespace
-
-bool mods_mutating(const ModsPanel& panel) noexcept {
-    return panel.installing || panel.removal.busy || panel.skipped_op.busy;
-}
 
 bool mods_list_refreshing(const ModsPanel& panel) noexcept {
     return !panel.scanned || panel.scan_state.list_refresh_outstanding();
@@ -2377,17 +2377,20 @@ void mods_outdated_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, U
 
 void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, ModsPanel& panel, HWND window) {
     const auto& session = launcher.session();
-    // MY MODS opened from another tab, or Mod Manager opened fresh: request the refresh BEFORE
-    // pump_scan() so we never double-launch or skip refreshing after Mod Manager was closed.
-    if (!panel.scanned) {
+    // Fresh Mod Manager opening (shown_tab == -1) always gets a brand-new scan request even if a
+    // scan from a previous opening is still running, so edits stay locked until a post-open read
+    // lands. Switching back to MY MODS from another tab also triggers a refresh.
+    if (panel.shown_tab == -1) {
+        request_scan(panel, session);
+    } else if (!panel.scanned) {
         if (panel.root.empty() || !panel.scan_state.list_refresh_requested())
             request_scan(panel, session);
-    } else if (panel.tab == 0 && panel.shown_tab != -1 && panel.shown_tab != 0) {
+    } else if (panel.tab == 0 && panel.shown_tab != 0) {
         request_scan(panel, session);
     }
     pump_scan(panel);
     panel.shown_tab = panel.tab;
-    collect_install(panel, session);
+    collect_install(panel);
     collect_skipped_op(panel, session);
     pump_conflict_check(panel);
     settle_profile(panel);
@@ -2411,6 +2414,7 @@ void mods_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, Mo
         panel.message.clear();
         panel.scanned = false;
         panel.scan_state.scanned = false;
+        panel.shown_tab = -1;
         ui.play_after_install = false;   // leaving the page is a change of mind
     };
 
