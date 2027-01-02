@@ -220,25 +220,50 @@ void duplicate_full_names_stay_consistent_across_row_overview_and_install() {
             "categories_by_folder reflects the winning 2.0.0 entry");
     }
 
-    // Case C: A newer deprecated duplicate must not hide an active entry in either listing order.
+    // Case C: A newer deprecated duplicate must not hide an active entry in either listing order,
+    // and installing a pack that needs the deprecated 2.0.0 must not downgrade an installed 1.5.0
+    // to the active 1.0.0 row.
     {
         auto active_v1 = make_package("Team", "Deck", "1.0.0", {"Mods", "Decks"}, 20, 2, "2026-12-01T00:00:00Z");
         active_v1.deprecated = false;
         auto deprecated_v2 = make_package("Team", "Deck", "2.0.0", {"Mods", "Decks"}, 40, 4, "2026-12-05T00:00:00Z");
         deprecated_v2.deprecated = true;
+        auto pack = make_package("Team", "Pack", "1.0.0", {"Mods", "Packs"}, 10, 1, "2026-12-06T00:00:00Z");
+        pack.versions[0].dependencies = {"Team-Deck-2.0.0"};
 
-        ts::Installed installed;
+        ts::Installed none_installed;
+        ts::Installed installed_150{{"Team-Deck", "1.5.0"}};
         ts::CategoryFilter none;
-        for (const auto& order : {std::vector<ts::Package>{active_v1, deprecated_v2},
-                                  std::vector<ts::Package>{deprecated_v2, active_v1}}) {
+        for (const auto& order : {std::vector<ts::Package>{active_v1, deprecated_v2, pack},
+                                  std::vector<ts::Package>{deprecated_v2, active_v1, pack}}) {
             auto snap = StoreSnapshot::build(order);
-            expect(snap.packages.size() == 1 && !snap.packages[0].deprecated &&
-                       snap.packages[0].latest().number == "1.0.0",
+            const auto* deck = snap.index.find_by_full_name(snap.packages, "Team-Deck");
+            expect(deck && !deck->deprecated && deck->latest().number == "1.0.0",
                    "non-deprecated 1.0.0 beats deprecated 2.0.0 regardless of listing order");
-            const auto rows = snap.index.visible_indices(snap.packages, installed, none, "", 0);
+            const auto rows = snap.index.visible_indices(snap.packages, none_installed, none, "Deck", 0);
             expect(rows.size() == 1 && snap.packages[rows[0]].latest().number == "1.0.0",
                    "non-deprecated 1.0.0 remains visible when a newer duplicate is deprecated");
+
+            const auto* pack_row = snap.index.find_by_full_name(snap.packages, "Team-Pack");
+            expect(pack_row != nullptr, "pack is present in snapshot");
+            const auto plan = dingosdk::launcher_gui::plan_store_install(*pack_row, snap.packages, installed_150);
+            expect(!plan.ok() && plan.packages.empty(),
+                   "pack needing deprecated 2.0.0 must not queue active 1.0.0 over installed 1.5.0");
+            expect(plan.missing == std::vector<std::string>{"Team-Deck-2.0.0"},
+                   "unmet minimum dependency version is reported");
         }
+
+        // When an active 2.0.0 exists, installing the pack upgrades 1.5.0 cleanly.
+        auto active_v2 = deprecated_v2;
+        active_v2.deprecated = false;
+        auto snap_ok = StoreSnapshot::build({active_v1, active_v2, pack});
+        const auto* pack_row = snap_ok.index.find_by_full_name(snap_ok.packages, "Team-Pack");
+        const auto plan_ok = dingosdk::launcher_gui::plan_store_install(*pack_row, snap_ok.packages, installed_150);
+        expect(plan_ok.ok() && plan_ok.packages.size() == 2 &&
+                   plan_ok.packages[0].full_name == "Team-Deck" &&
+                   plan_ok.packages[0].latest().number == "2.0.0" &&
+                   plan_ok.packages[1].full_name == "Team-Pack",
+               "active 2.0.0 satisfies the pack dependency and upgrades 1.5.0");
     }
 }
 

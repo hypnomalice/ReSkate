@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Engine/Core/Text/ascii.h"
 #include "thunderstore.h"
 
 #include <algorithm>
@@ -18,16 +19,9 @@
 // thousands of packages every frame).
 namespace dingosdk::launcher_gui {
 
-inline std::string ascii_lower_copy(std::string_view text) {
-    std::string out(text);
-    for (char& ch : out)
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    return out;
-}
-
 inline bool package_is_nsfw(const thunderstore::Package& package) {
     return package.nsfw || std::any_of(package.categories.begin(), package.categories.end(),
-        [](const std::string& category) { return ascii_lower_copy(category) == "nsfw"; });
+        [](const std::string& category) { return dingosdk::ascii_lower(category) == "nsfw"; });
 }
 
 // True when `candidate` should supersede an earlier `existing` listing entry sharing the same
@@ -82,10 +76,8 @@ struct StoreIndex {
     std::vector<std::size_t> extra_folder_collisions;
     std::vector<std::pair<std::string, int>> category_counts;
 
-    static std::string ascii_lower(std::string_view text) { return ascii_lower_copy(text); }
-
-    void rebuild(std::span<const thunderstore::Package> packages, std::uint64_t explicit_generation = 0) {
-        generation = explicit_generation ? explicit_generation : (generation + 1);
+    void rebuild(std::span<const thunderstore::Package> packages) {
+        ++generation;
         entries.clear();
         entries.reserve(packages.size());
         by_folder.clear();
@@ -99,9 +91,9 @@ struct StoreIndex {
             const auto& package = packages[i];
             Entry entry;
             entry.folder = thunderstore::folder_for(package.full_name);
-            entry.title_lower = ascii_lower(package.title());
-            entry.owner_lower = ascii_lower(package.owner);
-            entry.description_lower = package.versions.empty() ? std::string{} : ascii_lower(package.latest().description);
+            entry.title_lower = dingosdk::ascii_lower(package.title());
+            entry.owner_lower = dingosdk::ascii_lower(package.owner);
+            entry.description_lower = package.versions.empty() ? std::string{} : dingosdk::ascii_lower(package.latest().description);
             entry.nsfw = package_is_nsfw(package);
 
             const auto [it, inserted] = by_full_name.try_emplace(package.full_name, i);
@@ -178,7 +170,7 @@ struct StoreIndex {
                                              const thunderstore::Installed& installed,
                                              const thunderstore::CategoryFilter& categories,
                                              std::string_view search, int sort) const {
-        const auto query = ascii_lower(search);
+        const auto query = dingosdk::ascii_lower(search);
         const auto count = std::min(packages.size(), entries.size());
         std::vector<std::size_t> result;
         result.reserve(count);
@@ -264,23 +256,46 @@ struct StoreBrowseCache {
     }
 };
 
-// Complete Thunderstore listing payload prepared on the worker thread so collect_listing() only
-// swaps pointers on the UI thread.
+// Complete Thunderstore listing payload prepared on the worker thread so the lock hold during
+// collect_listing() is a brief move (previous containers are released on the UI thread when
+// replaced).
 struct StoreSnapshot {
     std::vector<thunderstore::Package> packages;
     StoreIndex index;
     std::map<std::string, std::vector<std::string>, std::less<>> categories_by_folder;
 
-    static StoreSnapshot build(std::vector<thunderstore::Package> raw_packages, std::uint64_t generation = 1) {
+    static StoreSnapshot build(std::vector<thunderstore::Package> raw_packages) {
         StoreSnapshot snap;
         deduplicate_listing(raw_packages);
         snap.packages = std::move(raw_packages);
-        snap.index.rebuild(snap.packages, generation);
+        snap.index.rebuild(snap.packages);
         for (std::size_t i = 0; i < snap.packages.size(); ++i)
             snap.categories_by_folder[snap.index.entries[i].folder] = snap.packages[i].categories;
         return snap;
     }
 };
+
+struct StoreInstallPlan {
+    std::vector<thunderstore::Package> packages;
+    std::vector<std::string> missing;
+
+    bool ok() const noexcept { return missing.empty(); }
+};
+
+// Resolves `package` and its dependencies against the deduplicated `listing` and `installed`
+// versions. If any required dependency is absent or only available below the minimum version
+// (for example when a newer duplicate was deprecated and the active row is older), returns an
+// empty install list with `missing` populated so the caller can report it and leave existing
+// installed mods untouched.
+inline StoreInstallPlan plan_store_install(const thunderstore::Package& package,
+                                           std::span<const thunderstore::Package> listing,
+                                           const thunderstore::Installed& installed) {
+    StoreInstallPlan plan;
+    auto resolved = thunderstore::with_dependencies(package, listing, installed, &plan.missing);
+    if (!plan.missing.empty()) return plan;
+    plan.packages = std::move(resolved);
+    return plan;
+}
 
 // Applies a completed worker listing handover onto the UI state. On error, retains the previous
 // successful packages, index, category map, and generation untouched.

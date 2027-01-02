@@ -267,9 +267,21 @@ void start_store_install(ModsPanel& panel, std::vector<thunderstore::Package> pa
             if (job->store && !over(job->state)) queued.insert(job->package.full_name);
     }
     std::vector<std::shared_ptr<Download>> jobs;
+    std::vector<std::string> blocked;
     for (const auto& package : packages) {
+        auto plan = plan_store_install(package, panel.store.packages, installed);
+        if (!plan.ok()) {
+            std::string needs;
+            for (std::size_t i = 0; i < plan.missing.size(); ++i)
+                needs += (i ? ", " : "") + plan.missing[i];
+            const std::string detail = std::format("{} needs {}, which is not available in the listing.",
+                                                   package.title(), needs);
+            log(logging::Level::warning, "Thunderstore install skipped: " + detail);
+            blocked.push_back(detail);
+            continue;
+        }
         std::vector<std::string> brings;
-        for (auto& needed : thunderstore::with_dependencies(package, panel.store.packages, installed)) {
+        for (auto& needed : plan.packages) {
             // What it brings in: a dependency that is not installed at all now (one only updated was there before).
             const auto folder = ts::folder_for(needed.full_name);
             if (needed.full_name != package.full_name && !had.contains(folded(folder))) brings.push_back(folder);
@@ -286,6 +298,14 @@ void start_store_install(ModsPanel& panel, std::vector<thunderstore::Package> pa
         if (!brings.empty()) queue.brought.emplace_back(ts::folder_for(package.full_name), std::move(brings));
     }
     enqueue(panel, std::move(jobs));
+    if (!blocked.empty()) {
+        std::string summary;
+        for (std::size_t i = 0; i < blocked.size() && i < 3; ++i)
+            summary += (i ? " | " : "") + blocked[i];
+        if (blocked.size() > 3) summary += std::format(" | and {} more", blocked.size() - 3);
+        panel.message = std::move(summary);
+        panel.message_error = true;
+    }
 }
 
 void collect_install(ModsPanel& panel, const launcher_app::Session& session) {

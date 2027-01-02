@@ -28,6 +28,7 @@ struct FramePacer {
     Duration last_input{};
     bool has_frame{};
     bool has_input{};
+    bool focus_loss_pending{};
 
     void note_input(Duration now) noexcept {
         last_input = now;
@@ -38,9 +39,23 @@ struct FramePacer {
         has_input = false;
     }
 
+    // Call whenever window foreground state changes. Losing focus schedules one immediate
+    // unfocused frame so ImGui and PadFeed process the focus loss and release any held buttons
+    // or sticks before the window settles at unfocused_interval (4 Hz).
+    void note_focus_change(bool foreground, Duration now) noexcept {
+        if (foreground) {
+            focus_loss_pending = false;
+            note_input(now);
+        } else {
+            clear_input();
+            focus_loss_pending = true;
+        }
+    }
+
     void note_frame(Duration now) noexcept {
         last_frame = now;
         has_frame = true;
+        focus_loss_pending = false;
     }
 
     bool input_recent(Duration now) const noexcept {
@@ -57,7 +72,7 @@ struct FramePacer {
 
     // How long to wait before starting the next frame (0 means paint now).
     Duration wait_duration(Duration now, bool foreground, bool animating) const noexcept {
-        if (!has_frame) return Duration{0};
+        if (!has_frame || focus_loss_pending) return Duration{0};
         if (now <= last_frame) return target_interval(now, foreground, animating);
         const auto target = target_interval(now, foreground, animating);
         const auto elapsed = now - last_frame;
@@ -105,23 +120,7 @@ struct ResizePacer {
 
     void clear_pending() noexcept { pending = false; }
 
-    // Records a non-minimized WM_SIZE. Returns true if the caller should paint now; otherwise
-    // `delay_out` receives the remaining delay until the next allowed paint.
-    bool on_size(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
-        pacer.note_input(now);
-        pending = true;
-        const auto wait = pacer.wait_duration(now, true, true);
-        if (wait.count() <= 0) {
-            pending = false;
-            delay_out = FramePacer::Duration{0};
-            return true;
-        }
-        delay_out = wait;
-        return false;
-    }
-
-    // Called when the resize timer fires. Returns true if the coalesced size should paint now.
-    bool on_timer(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
+    bool try_paint(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
         if (!pending) {
             delay_out = FramePacer::Duration{0};
             return false;
@@ -134,6 +133,19 @@ struct ResizePacer {
         }
         delay_out = wait;
         return false;
+    }
+
+    // Records a non-minimized WM_SIZE. Returns true if the caller should paint now; otherwise
+    // `delay_out` receives the remaining delay until the next allowed paint.
+    bool on_size(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
+        pacer.note_input(now);
+        pending = true;
+        return try_paint(pacer, now, delay_out);
+    }
+
+    // Called when the resize timer fires. Returns true if the coalesced size should paint now.
+    bool on_timer(FramePacer& pacer, FramePacer::Duration now, FramePacer::Duration& delay_out) noexcept {
+        return try_paint(pacer, now, delay_out);
     }
 
     // Called on WM_EXITSIZEMOVE. Returns true if a deferred final size still needs to be painted.

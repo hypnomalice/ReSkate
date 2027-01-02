@@ -182,6 +182,12 @@ std::vector<Package> with_dependencies(const Package& package, std::span<const P
                 if (unknown && std::find(unknown->begin(), unknown->end(), name) == unknown->end()) unknown->push_back(name);
                 continue;
             }
+            if (needed->versions.empty() ||
+                (!version.empty() && compare_versions(needed->latest().number, version) < 0)) {
+                const std::string unmet = version.empty() ? name : (name + "-" + version);
+                if (unknown && std::find(unknown->begin(), unknown->end(), unmet) == unknown->end()) unknown->push_back(unmet);
+                continue;
+            }
             // The newest is installed unless only an older one will do, which no listing says:
             // a dependency names the oldest version that works.
             self(self, *needed);

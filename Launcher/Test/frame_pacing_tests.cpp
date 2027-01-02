@@ -16,6 +16,7 @@ using dingosdk::launcher_gui::PadState;
 using dingosdk::launcher_gui::ResizePacer;
 using Duration = FramePacer::Duration;
 
+constexpr std::uint16_t right_thumb = 0x0080;
 constexpr std::uint16_t button_b = 0x2000;
 
 void expect(bool condition, const char* message) {
@@ -378,6 +379,145 @@ void interactive_resizing_respects_ceiling_and_paints_final_size() {
     expect(painted_w == 1555 && painted_h == 888, "final client size is painted when resize drag ends");
 }
 
+// Round 3 Must-Fix: Losing focus while a controller button or stick is held must process one
+// unfocused frame immediately (clearing held state) before settling at 4 Hz, so returning focus
+// within the 250 ms unfocused interval cannot complete a click or jump the pointer.
+void focus_loss_processes_unfocused_frame_before_settling() {
+    // Part A: R3 held over an ImGui button, focus lost at +5 ms, R3 released while away, focus back at +200 ms.
+    {
+        ImGuiScope imgui;
+        FramePacer pacer;
+        PadFeed feed(false);
+        auto& io = ImGui::GetIO();
+
+        PadState pad;
+        pad.connected = true;
+        int clicks = 0;
+        int unfocused_frames = 0;
+        Duration last_paint{0};
+
+        auto draw = [&](Duration at, bool foreground, const PadState& raw_pad) {
+            const float dt = pacer.has_frame && at > last_paint
+                ? static_cast<float>((at - last_paint).count()) * 1e-6f
+                : 1.0f / 60.0f;
+            io.DeltaTime = dt;
+            pacer.note_frame(at);
+            last_paint = at;
+            if (!foreground) ++unfocused_frames;
+            const PadState effective = foreground ? raw_pad : PadState{};
+            if (feed.update(io, effective, 1.0f)) pacer.note_input(at);
+            ImGui::NewFrame();
+            feed.after_new_frame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(ImVec2(400, 200));
+            ImGui::Begin("Test", nullptr, ImGuiWindowFlags_NoDecoration);
+            ImGui::SetCursorPos(ImVec2(50, 50));
+            if (ImGui::Button("Action", ImVec2(120, 40))) ++clicks;
+            ImGui::End();
+            ImGui::Render();
+        };
+
+        // Bring up the pad pointer over the button at (100, 70), then press R3 and hold it.
+        io.MousePos = ImVec2(100, 70);
+        io.AddFocusEvent(true);
+        PadState r3 = pad;
+        r3.right_x = 12000;
+        draw(Duration{1'000'000}, true, r3);          // wake pointer
+        io.MousePos = ImVec2(100, 70);
+        r3.right_x = 0;
+        draw(Duration{1'016'000}, true, r3);          // hover over button
+        r3.buttons = right_thumb;
+        const Duration press_at{1'032'000};
+        draw(press_at, true, r3);                     // press R3 over button and hold
+
+        // Lose focus 5 ms later while R3 is still down.
+        const Duration blur_at = press_at + Duration{5'000};
+        io.AddFocusEvent(false);
+        pacer.note_focus_change(false, blur_at);
+        expect(pacer.wait_duration(blur_at, false, true) == Duration{0},
+            "losing focus must schedule one immediate unfocused frame");
+        draw(blur_at, false, r3);
+        expect(unfocused_frames == 1, "one unfocused frame ran immediately on focus loss");
+        expect(pacer.wait_duration(blur_at + Duration{10'000}, false, false) ==
+                   FramePacer::unfocused_interval - Duration{10'000},
+            "after processing focus loss, pacer settles at unfocused_interval");
+
+        // User releases R3 while away, then refocuses the launcher at +200 ms (< 250 ms).
+        const Duration return_at = press_at + Duration{200'000};
+        io.AddFocusEvent(true);
+        pacer.note_focus_change(true, return_at);
+        expect(pacer.wait_duration(return_at, true, false) == Duration{0},
+            "regaining focus paints immediately");
+        draw(return_at, true, pad);
+        draw(return_at + Duration{16'000}, true, pad);
+        expect(clicks == 0, "releasing R3 while unfocused must not click the button on return");
+    }
+
+    // Part B: Held right stick and Steam Deck trackpad across a <250 ms focus round-trip.
+    for (bool trackpad : {false, true}) {
+        ImGuiScope imgui;
+        FramePacer pacer;
+        PadFeed feed(trackpad);
+        auto& io = ImGui::GetIO();
+        io.MousePos = ImVec2(400, 300);
+        io.AddFocusEvent(true);
+
+        PadState rest;
+        rest.connected = true;
+        Duration now{1'000'000};
+        for (int i = 0; i < 25; ++i) {
+            io.DeltaTime = 1.0f / 60.0f;
+            pacer.note_frame(now);
+            feed.update(io, rest, 1.0f);
+            ImGui::NewFrame();
+            feed.after_new_frame();
+            ImGui::EndFrame();
+            now += Duration{16'000};
+        }
+
+        // Hold stick at full tilt while focused.
+        PadState tilted = rest;
+        tilted.right_x = 32767;
+        io.DeltaTime = 1.0f / 60.0f;
+        pacer.note_frame(now);
+        feed.update(io, tilted, 1.0f);
+        ImGui::NewFrame();
+        feed.after_new_frame();
+        ImGui::EndFrame();
+        const float x_before_blur = io.MousePos.x;
+
+        // Lose focus at +5 ms: one unfocused frame runs with empty PadState.
+        const Duration blur_at = now + Duration{5'000};
+        io.AddFocusEvent(false);
+        pacer.note_focus_change(false, blur_at);
+        expect(pacer.wait_duration(blur_at, false, true) == Duration{0},
+            "focus loss while stick held schedules immediate unfocused frame");
+        io.DeltaTime = 0.005f;
+        pacer.note_frame(blur_at);
+        feed.update(io, PadState{}, 1.0f);
+        ImGui::NewFrame();
+        feed.after_new_frame();
+        ImGui::EndFrame();
+
+        // Hold stick at full tilt while away, then return focus at +200 ms (with mouse cursor
+        // back at x_before_blur). Because the unfocused frame cleared pointing_/rest_known_,
+        // PadFeed must not jump the pointer by 200 ms of stick/trackpad motion.
+        const Duration return_at = now + Duration{200'000};
+        io.AddFocusEvent(true);
+        io.AddMousePosEvent(x_before_blur, 300.0f);
+        pacer.note_focus_change(true, return_at);
+        io.DeltaTime = 0.195f;
+        pacer.note_frame(return_at);
+        feed.update(io, tilted, 1.0f);
+        ImGui::NewFrame();
+        feed.after_new_frame();
+        const float moved = std::abs(io.MousePos.x - x_before_blur);
+        ImGui::EndFrame();
+        expect(!feed.pointing() && moved < 0.01f,
+            "returning focus with stick/trackpad held must produce 0 px movement after unfocused clear");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -392,6 +532,7 @@ int main() {
         first_movement_and_scroll_after_idle_are_bounded();
         focused_search_field_returns_to_idle_and_wakes_on_key();
         interactive_resizing_respects_ceiling_and_paints_final_size();
+        focus_loss_processes_unfocused_frame_before_settling();
         std::cout << "Launcher frame pacing tests passed\n";
         return 0;
     } catch (const std::exception& error) {

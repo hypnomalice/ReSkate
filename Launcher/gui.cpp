@@ -928,8 +928,7 @@ int run(const launcher_app::Session& session, const std::vector<std::wstring>& a
             const auto now = monotonic_now();
             if (foreground != was_foreground) {
                 was_foreground = foreground;
-                if (foreground) pacer.note_input(now);
-                else pacer.clear_input();
+                pacer.note_focus_change(foreground, now);
             }
             // Do not keep active_interval just for WantTextInput: keyboard messages wake the loop
             // and renew input_hold while typing, and mouse selection drags hold IsAnyMouseDown().
