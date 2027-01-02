@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Engine/Vfs/mod_list.h"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -37,7 +39,8 @@ enum class WatchPollStatus {
 enum class WatchEvent {
     none,
     content_changed,
-    root_changed
+    root_changed,
+    root_replaced
 };
 
 // Returns false for generated/staging dot-folders and auxiliary dot-files directly under Mods/
@@ -62,7 +65,7 @@ bool is_relevant_mods_change(std::basic_string_view<CharT> relative_path) noexce
     if (top.front() != CharT('.')) return true;
     if (sep != relative_path.size()) return false;
 
-    constexpr std::string_view exclusions = ".reskate-excluded.json";
+    constexpr std::string_view exclusions{mods::exclusions_file};
     if (top.size() != exclusions.size()) return false;
     for (std::size_t i = 0; i < exclusions.size(); ++i) {
         const auto ch = top[i];
@@ -106,8 +109,7 @@ public:
         if (mods_folder_.empty()) return WatchEvent::none;
         WatchEvent result = WatchEvent::none;
         const auto merge = [&](WatchEvent ev) {
-            if (ev == WatchEvent::root_changed) result = WatchEvent::root_changed;
-            else if (ev == WatchEvent::content_changed && result == WatchEvent::none) result = WatchEvent::content_changed;
+            if (static_cast<int>(ev) > static_cast<int>(result)) result = ev;
         };
 
         // 1. Poll the companion parent watch first so creating, deleting, renaming, or replacing Mods
@@ -117,10 +119,10 @@ public:
             if (pstatus == WatchPollStatus::failed) {
                 backend_.close_parent(parent_handle_);
                 next_retry_ = now + failure_backoff();
-                if (verify_or_reconcile_mods(now)) merge(WatchEvent::root_changed);
+                merge(verify_or_reconcile_mods(now));
                 if (!backend_.mods_valid(mods_handle_)) return result;
             } else if (pstatus == WatchPollStatus::relevant_change) {
-                if (verify_or_reconcile_mods(now)) merge(WatchEvent::root_changed);
+                merge(verify_or_reconcile_mods(now));
             } else if (!backend_.mods_valid(mods_handle_) && active()) {
                 // Parent-only watch polled cleanly after recovery.
                 consecutive_failures_ = 0;
@@ -140,10 +142,10 @@ public:
                 watched_id_ = {};
                 const bool still_exists = backend_.is_directory(mods_folder_);
                 mods_exists_without_watch_ = still_exists;
+                unwatched_id_ = still_exists ? backend_.directory_identity(mods_folder_) : DirIdentity{};
                 next_retry_ = now + failure_backoff();
-                if (!still_exists) return WatchEvent::root_changed;
-                const auto current_id = backend_.directory_identity(mods_folder_);
-                if (prior_id.valid && current_id.valid && current_id != prior_id) return WatchEvent::root_changed;
+                if (!still_exists) return WatchEvent::root_replaced;
+                if (prior_id.valid && unwatched_id_.valid && unwatched_id_ != prior_id) return WatchEvent::root_replaced;
                 return result;
             }
             consecutive_failures_ = 0;
@@ -159,7 +161,7 @@ public:
             if (!backend_.parent_valid(parent_handle_) &&
                 (next_identity_check_ == TimePoint{} || now >= next_identity_check_)) {
                 next_identity_check_ = now + retry_interval_;
-                if (verify_or_reconcile_mods(now)) merge(WatchEvent::root_changed);
+                merge(verify_or_reconcile_mods(now));
             }
         }
 
@@ -174,11 +176,19 @@ public:
                 if (!parent.empty() && backend_.is_directory(parent)) {
                     parent_handle_ = backend_.open_parent(parent);
                 }
-                if (verify_or_reconcile_mods(now)) merge(WatchEvent::root_changed);
+                merge(verify_or_reconcile_mods(now));
                 next_retry_ = backend_.parent_valid(parent_handle_) ? TimePoint{} : (now + retry_interval_);
             } else {
                 const bool after_poll_failure = consecutive_failures_ > 0;
+                const bool had_unwatched = mods_exists_without_watch_;
+                const auto prior_unwatched_id = unwatched_id_;
                 reopen(now);
+                const bool now_exists = backend_.mods_valid(mods_handle_) || mods_exists_without_watch_;
+                const auto current_id = backend_.mods_valid(mods_handle_) ? watched_id_ : unwatched_id_;
+                if ((had_unwatched && !now_exists) || (!had_unwatched && !was_watching_mods && now_exists) ||
+                    (prior_unwatched_id.valid && current_id.valid && current_id != prior_unwatched_id)) {
+                    merge(WatchEvent::root_replaced);
+                }
                 const bool gained = (!was_active && active()) || (!was_watching_mods && backend_.mods_valid(mods_handle_));
                 if (gained) {
                     if (after_poll_failure) {
@@ -219,34 +229,50 @@ public:
         backend_.close_mods(mods_handle_);
         backend_.close_parent(parent_handle_);
         watched_id_ = {};
+        unwatched_id_ = {};
         mods_exists_without_watch_ = false;
     }
 
 private:
-    bool verify_or_reconcile_mods(TimePoint now) {
+    WatchEvent verify_or_reconcile_mods(TimePoint now) {
         const bool exists = backend_.is_directory(mods_folder_);
         if (backend_.mods_valid(mods_handle_)) {
             if (!exists) {
                 reopen(now);
-                return true;
+                return WatchEvent::root_replaced;
             }
             const auto current_id = backend_.directory_identity(mods_folder_);
-            if (!watched_id_.valid || !current_id.valid || current_id != watched_id_) {
+            if (watched_id_.valid && current_id.valid && current_id != watched_id_) {
                 reopen(now);
-                return true;
+                return WatchEvent::root_replaced;
             }
-            return false;
+            if (!watched_id_.valid || !current_id.valid) {
+                reopen(now);
+                return WatchEvent::root_changed;
+            }
+            return WatchEvent::none;
         }
 
         if (exists) {
-            reopen(now);
-            return true;
+            if (!mods_exists_without_watch_) {
+                reopen(now);
+                return WatchEvent::root_replaced;
+            }
+            const auto current_id = backend_.directory_identity(mods_folder_);
+            if (unwatched_id_.valid && current_id.valid && current_id != unwatched_id_) {
+                reopen(now);
+                return WatchEvent::root_replaced;
+            }
+            // Same directory whose recursive watch previously failed to open: keep the retry
+            // deadline instead of re-attempting open and rescanning on every sibling parent change.
+            return WatchEvent::none;
         }
         if (mods_exists_without_watch_) {
             mods_exists_without_watch_ = false;
-            return true;
+            unwatched_id_ = {};
+            return WatchEvent::root_replaced;
         }
-        return false;
+        return WatchEvent::none;
     }
 
     void reopen(TimePoint now) {
@@ -265,6 +291,7 @@ private:
             mods_handle_ = backend_.open_mods(mods_folder_, opened_id);
             if (backend_.mods_valid(mods_handle_)) {
                 watched_id_ = opened_id;
+                unwatched_id_ = {};
                 mods_exists_without_watch_ = false;
                 next_identity_check_ = now + retry_interval_;
                 const auto current_id = backend_.directory_identity(mods_folder_);
@@ -276,6 +303,7 @@ private:
                         watched_id_ = opened_id;
                     } else {
                         mods_exists_without_watch_ = true;
+                        unwatched_id_ = backend_.directory_identity(mods_folder_);
                     }
                 }
                 next_retry_ = (!backend_.mods_valid(mods_handle_) || !backend_.parent_valid(parent_handle_))
@@ -284,11 +312,13 @@ private:
                 return;
             }
             mods_exists_without_watch_ = true;
+            unwatched_id_ = backend_.directory_identity(mods_folder_);
             next_retry_ = now + retry_interval_;
             return;
         }
 
         mods_exists_without_watch_ = false;
+        unwatched_id_ = {};
         next_retry_ = backend_.parent_valid(parent_handle_) ? TimePoint{} : (now + retry_interval_);
     }
 
@@ -305,6 +335,7 @@ private:
     typename Backend::ModsHandle mods_handle_{};
     typename Backend::ParentHandle parent_handle_{};
     DirIdentity watched_id_{};
+    DirIdentity unwatched_id_{};
     bool mods_exists_without_watch_{};
     std::size_t consecutive_failures_{};
     bool pending_recovery_notify_{};

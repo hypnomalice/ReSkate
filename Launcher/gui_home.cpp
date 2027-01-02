@@ -688,7 +688,7 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
         }
     }
     // Update the home-screen mod summary BEFORE PLAY builds its subtitle, update badge, and click
-    // handler, so an accepted Thunderstore refresh updates ui.mods_pending before PLAY consumes it.
+    // handler, so an accepted Thunderstore refresh updates the summary before PLAY consumes it.
     ui.mods_summary.step(
         HomeModsSummaryInput{
             now_time,
@@ -701,14 +701,7 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
         [](const std::filesystem::path& game_dir) { return launcher_mods::mods_root(game_dir); },
         [](const std::filesystem::path& data_root) { return mods::scan_mods(data_root); },
         [&](const thunderstore::Installed& installed) { return updates(mods_panel.store, installed).size(); });
-    {
-        const auto& summary = ui.mods_summary.view();
-        ui.mods_pending = summary.pending;
-        ui.mods_enabled = summary.enabled;
-        ui.mods_mark_bad = summary.mark_bad;
-        ui.mods_mark = summary.mark;
-        ui.mods_detail = summary.detail;
-    }
+    const auto& mods_summary = ui.mods_summary.view();
 
     const bool modal = ui.settings || ui.changelog || ui.news || ui.legal.open >= 0 || ui.legal.agreement || ui.mods || ui.sign_in || qr_open || state.prompt.has_value() ||
         ui.steam_offline || state.phase == Phase::mods_broken || ui.mods_update_prompt;
@@ -769,10 +762,10 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
                 const auto* known = ui.start_maps ? launcher_start_maps::find_start_map(*ui.start_maps, chosen) : nullptr;
                 map = known ? known->name : std::string();
             }
-            const auto mods_text = ui.mods_enabled == 1 ? std::string("1 mod") : std::format("{} mods", ui.mods_enabled);
+            const auto mods_text = mods_summary.enabled == 1 ? std::string("1 mod") : std::format("{} mods", mods_summary.enabled);
             detail = !state.config ? std::string("Ready   /   Offline")
-                   : map.empty() ? (ui.mods_enabled ? "Ready   /   " + mods_text : std::string("Ready"))
-                   : ui.mods_enabled ? "Ready   /   " + map + " with " + mods_text : "Ready   /   " + map;
+                   : map.empty() ? (mods_summary.enabled ? "Ready   /   " + mods_text : std::string("Ready"))
+                   : mods_summary.enabled ? "Ready   /   " + map + " with " + mods_text : "Ready   /   " + map;
         }
         // Not while mods are still coming in: Skate would start on a Mods folder half written.
         if (mods_panel.installing) {
@@ -795,22 +788,22 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
         case Phase::ready:
             // Mods with updates waiting: ask first, once a session. Playing on
             // the old version is a choice, not a mistake, so it stays offered.
-            if (ui.mods_pending && !ui.mods_updates_ignored) ui.mods_update_prompt = true;
+            if (mods_summary.pending && !ui.mods_updates_ignored) ui.mods_update_prompt = true;
             else launcher.play();
             break;
         case Phase::failed: launcher.check(); break;
         default: break;
         }
     };
-    const auto play_mark = state.phase == Phase::ready && ui.mods_pending
-        ? (ui.mods_pending == 1 ? std::string("1 MOD UPDATE") : std::format("{} MOD UPDATES", ui.mods_pending))
+    const auto play_mark = state.phase == Phase::ready && mods_summary.pending
+        ? (mods_summary.pending == 1 ? std::string("1 MOD UPDATE") : std::format("{} MOD UPDATES", mods_summary.pending))
         : std::string();
     if (action_tile(draw, fonts, primary, primary_size, label, detail, enabled && !modal, secondary, play_mark)) act();
     // A controller starts on PLAY.
     if (!modal) default_focus();
     if (account_plate(draw, fonts, plate, plate_size, greet ? "Welcome, " + ui.steam_name : std::string("ReSkate"), version,
             launcher.settings().offline ? ImTextureID{} : ui.steam_avatar, !modal)) ui.settings = true;
-    if (mods_tile(draw, fonts, mods_position, mods_size, !modal, ui.mods_detail, ui.mods_mark, ui.mods_mark_bad)) {
+    if (mods_tile(draw, fonts, mods_position, mods_size, !modal, mods_summary.detail, mods_summary.mark, mods_summary.mark_bad)) {
         ui.mods = true;
         mods_panel.scanned = false;
     }

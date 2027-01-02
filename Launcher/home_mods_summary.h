@@ -95,6 +95,7 @@ public:
         }
 
         if (watch_.configure(mods_root_dir_, watch_now)) {
+            clear_cached_summary();
             mark_disk_dirty(input.time, /*immediate=*/true);
             issue_retry_count_ = 0;
             next_issue_retry_at_ = -1e9;
@@ -102,8 +103,10 @@ public:
 
         const auto event = watch_.poll_event(watch_now);
         if (event != WatchEvent::none) {
-            mark_disk_dirty(input.time, event == WatchEvent::root_changed);
-            if (issue_retry_active_ && event == WatchEvent::root_changed) {
+            if (event == WatchEvent::root_replaced) clear_cached_summary();
+            const bool root_event = event == WatchEvent::root_changed || event == WatchEvent::root_replaced;
+            mark_disk_dirty(input.time, root_event);
+            if (issue_retry_active_ && root_event) {
                 issue_retry_count_ = 0;
                 next_issue_retry_at_ = -1e9;
             }
@@ -211,6 +214,17 @@ public:
     const Watch& watch() const noexcept { return watch_; }
 
 private:
+    void clear_cached_summary() noexcept {
+        has_good_summary_ = false;
+        cached_enabled_installed_.clear();
+        cached_installed_ = 0;
+        cached_enabled_ = 0;
+        cached_dropped_count_ = 0;
+        cached_first_dropped_.clear();
+        view_ = {};
+        store_dirty_ = false;
+    }
+
     void mark_disk_dirty(double now, bool immediate) noexcept {
         if (!disk_dirty_) {
             disk_dirty_ = true;

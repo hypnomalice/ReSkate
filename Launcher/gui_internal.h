@@ -512,17 +512,6 @@ struct Ui {
     std::array<char, 65> username{};
     std::array<char, 256> password{};
     std::array<char, 16> code{};
-    // The MOD MANAGER tile's "2 of 3 enabled", cached from the home-screen summary scan and
-    // refreshed when ModsWatch sees relevant changes, Mod Manager closes, installs settle, or
-    // a Thunderstore listing replacement is accepted.
-    std::string mods_detail;
-    // Its badge: updates waiting, or mods that did not load, which wins.
-    std::string mods_mark;
-    bool mods_mark_bad{};
-    // Thunderstore updates waiting, so PLAY can say so and ask before it
-    // launches without them. Answered once a session.
-    std::size_t mods_pending{};
-    std::size_t mods_enabled{};          // how many mods load, for what PLAY says it starts
     bool mods_update_prompt{};
     bool mods_updates_ignored{};
     // "Update them and play" said play: launch once the install finishes.

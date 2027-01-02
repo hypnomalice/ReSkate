@@ -417,6 +417,40 @@ void failed_recursive_watch_with_parent_retries_and_uses_fallback() {
         expect(scans >= 3 && scans <= 5, "fallback scan count over 90 s should be bounded (~4 scans)");
     }
 
+    // Case A2 (Round 3 Should-Fix #1): Sibling changes reported by the parent watch every 200 ms
+    // while recursive open keeps failing on the SAME Mods folder must not bypass the 2 s retry
+    // deadline or trigger 300+ full scans.
+    {
+        expect(mods::set_mod_enabled(mods_dir, "Team-Deck", true), "re-enable mod for parent-noise test");
+        FakeWatchBackend backend;
+        backend.fail_open_mods = true;
+        FakeSummary summary(std::in_place, std::move(backend));
+        const auto t0 = FakeSummary::Clock::now();
+        int scans = 0;
+
+        const auto step_at = [&](double sec) {
+            summary.step(
+                HomeModsSummaryInput{sec, root.path, false, false, 1},
+                t0 + std::chrono::milliseconds(static_cast<long long>(sec * 1000.0)),
+                [&](const fs::path&) { return mods_dir; },
+                [&](const fs::path& d) {
+                    ++scans;
+                    return mods::scan_mods(d);
+                },
+                [&](const ts::Installed& inst) { return count_store_updates(store_pkgs, inst); });
+        };
+
+        step_at(0.0);
+        for (int i = 1; i <= 300; ++i) {
+            summary.watch().backend_for_test().next_parent_poll = WatchPollStatus::relevant_change;
+            step_at(static_cast<double>(i) * 0.2);
+        }
+        expect(scans <= 4,
+               "sibling parent notifications with failed recursive watch must stay bounded (<=4 scans in 60 s)");
+        expect(summary.watch().backend_for_test().open_mods_calls <= 35,
+               "sibling parent notifications must keep the 2 s retry cadence (<=35 open attempts in 60 s)");
+    }
+
     // Case B: recursive open fails once, then succeeds on retry -> transitions to active & catches missed change.
     {
         expect(mods::set_mod_enabled(mods_dir, "Team-Deck", true), "re-enabling mod should succeed");
@@ -920,11 +954,93 @@ void temporary_and_persistent_mods_json_read_failures() {
 
         // Edit mods.json without delivering any watch notification (simulating Wine/macOS/SMB).
         expect(mods::set_mod_enabled(mods_dir, "Team-Deck", false), "disable mod silently");
-        step_at(10.0);
-        expect(scans == 1, "active watch should not rescan within 10 s when silent");
-        step_at(30.1);
+        step_at(29.999);
+        expect(scans == 1 && summary.view().enabled == 1,
+               "active watch should keep old count just before the 30 s fallback deadline");
+        step_at(30.0);
         expect(scans == 2 && summary.view().enabled == 0,
-               "30 s safety fallback should catch missed edits even when watch reports active");
+               "30 s safety fallback should catch missed edits right at 30.0 s even when watch reports active");
+    }
+
+    // Case E (Round 3 Should-Fix #2): Replacing Mods with a different folder (or switching root path)
+    // must clear the cached summary so a subsequent Thunderstore listing cannot advertise updates for
+    // mods from the replaced folder, while a same-directory watch reconnect keeps the good summary.
+    {
+        TempDir replace_root("replace-clears-cache");
+        const auto data_a = replace_root.path / "DataA";
+        const auto mods_a = data_a / "Mods";
+        const auto mods_old = data_a / "Mods.old";
+        create_mod(mods_a, "Team-Deck", "1.0.0");
+        create_mod(mods_a, "Team-Wheels", "1.0.0");
+
+        std::vector<ts::Package> store_v2{make_package("Team", "Deck", "2.0.0")};
+        FakeSummary summary;
+        const auto t0 = FakeSummary::Clock::now();
+        std::uint64_t store_gen = 0;
+        fs::path active_root = mods_a;
+
+        const auto step_at = [&](double sec) {
+            summary.step(
+                HomeModsSummaryInput{sec, replace_root.path, false, false, store_gen},
+                t0 + std::chrono::milliseconds(static_cast<long long>(sec * 1000.0)),
+                [&](const fs::path&) { return active_root; },
+                [&](const fs::path& d) { return mods::scan_mods(d); },
+                [&](const ts::Installed& inst) {
+                    return store_gen == 0 ? 0u : count_store_updates(store_v2, inst);
+                });
+        };
+
+        step_at(0.0);
+        expect(summary.view().enabled == 2 && summary.view().installed == 2 && summary.view().pending == 0,
+               "initial folder shows 2 of 2 enabled before listing arrives");
+
+        // Replace Mods with Mods.old + a new Mods containing only Other-Mod and a broken mods.json.
+        fs::rename(mods_a, mods_old);
+        create_mod(mods_a, "Other-Mod", "1.0.0");
+        write_text(mods_a / "mods.json", "{ broken");
+        summary.watch().backend_for_test().next_parent_poll = WatchPollStatus::relevant_change;
+        summary.watch().backend_for_test().mods_identity = DirIdentity{1, 0, 9001, true};
+        step_at(1.0);
+        expect(summary.view().enabled == 0 && summary.view().pending == 0 &&
+                   summary.view().mark_bad && summary.view().mark == "CHECK MODS",
+               "confirmed replacement with unreadable mods.json clears old counts and shows initial CHECK MODS");
+
+        // Listing arrives with Team-Deck 2.0.0: must NOT advertise an update for Mods.old's Team-Deck.
+        store_gen = 1;
+        step_at(1.5);
+        expect(summary.view().pending == 0 && summary.view().mark == "CHECK MODS",
+               "listing arrival after replacement must not advertise updates from Mods.old");
+
+        // Fix mods.json on the replacement folder -> clean read shows 1 of 1 enabled, 0 updates.
+        std::error_code ec;
+        fs::remove(mods_a / "mods.json", ec);
+        step_at(3.0);
+        expect(summary.view().enabled == 1 && summary.view().installed == 1 &&
+                   summary.view().pending == 0 && !summary.view().mark_bad,
+               "replacement folder clean read recovers to 1 of 1 enabled, 0 updates");
+
+        // Path switch to a new Mods root (e.g. ModData/Default/Mods) also clears cached summary.
+        const auto data_b = replace_root.path / "ModData" / "Default";
+        const auto mods_b = data_b / "Mods";
+        create_mod(mods_b, "Team-Deck", "1.0.0");
+        write_text(mods_b / "mods.json", "{ broken");
+        active_root = mods_b;
+        step_at(40.0); // past root_check_interval_
+        expect(summary.view().enabled == 0 && summary.view().pending == 0 && summary.view().mark == "CHECK MODS",
+               "switching Mods root path clears cached summary until the new folder reads cleanly");
+
+        // Same-directory watch reconnect keeps the last good count while mods.json is briefly malformed.
+        fs::remove(mods_b / "mods.json", ec);
+        step_at(42.0);
+        expect(summary.view().enabled == 1 && summary.view().pending == 1, "clean read of second root");
+        write_text(mods_b / "mods.json", "{ broken");
+        summary.watch().backend_for_test().next_mods_poll = WatchPollStatus::failed;
+        step_at(43.0); // poll failure on same directory
+        step_at(45.5); // watch retries and reconnects to same directory
+        step_at(45.6); // first clean poll emits recovery content_changed
+        step_at(47.5); // rate limit (5 s from t=42) elapses -> scan sees malformed mods.json
+        expect(summary.view().enabled == 1 && summary.view().pending == 1 && summary.view().mark == "CHECK MODS",
+               "same-directory watch reconnect retains last good count alongside CHECK MODS");
     }
 }
 
